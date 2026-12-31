@@ -1,0 +1,15 @@
+# Glossary
+- Authoritative source: registry or authority legally designated for a record.
+- Registry node: participating gateway or service exposing an approved interface.
+- National gateway: jurisdiction-controlled boundary applying local law and policy.
+- Relying party: organisation/person using a response to make a decision.
+- Property identity: reference to a parcel, building, unit, or legal interest.
+- WGPN-ID: optional network alias resolving to national identifiers; not a title number.
+- Owner-authorised verification: workflow initiated by a claimant; not proof of ownership.
+- Authority to act: legal/delegated power to sell, lease, encumber, or represent.
+- Provenance: where information came from, transformations, and time.
+- Freshness: compliance with a source-specific recency rule, not a guarantee of no later change.
+- Jurisdiction profile: versioned local legal, data, identity, access, and semantic rules.
+- Trust anchor: key/certificate/governance assertion accepted for a defined trust decision.
+- No-match: no result within a stated source and query scope, not proof no risk exists.
+- Unavailable: source could not provide a result; not a negative result.
