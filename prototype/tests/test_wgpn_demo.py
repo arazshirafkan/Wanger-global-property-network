@@ -25,6 +25,7 @@ class WgpnDemoTests(unittest.TestCase):
         self.assertEqual(b.result["tenure_type"], "LEASEHOLD")
         self.assertIn("registered_proprietor", a.result)
         self.assertIn("registered_proprietor", b.result)
+        self.assertEqual(a.freshness_assessment, "NOT_ASSESSED_DEMO")
 
     def test_response_is_bound_to_complete_request_and_audience(self):
         req = make_request("ALB", "WGPN:ALB:DEMO:1")
@@ -85,6 +86,12 @@ class WgpnDemoTests(unittest.TestCase):
     def test_timezone_is_required(self):
         req = make_request("ALB", "WGPN:ALB:DEMO:1", issued_at="2026-12-31T12:00:00")
         with self.assertRaisesRegex(ValueError, "TIMESTAMP_MUST_INCLUDE_TIMEZONE"):
+            self.node_a.verify(req)
+
+    def test_replayed_nonce_is_rejected(self):
+        req = make_request("ALB", "WGPN:ALB:DEMO:1")
+        self.node_a.verify(req)
+        with self.assertRaisesRegex(ValueError, "REPLAY_DETECTED"):
             self.node_a.verify(req)
 
 
