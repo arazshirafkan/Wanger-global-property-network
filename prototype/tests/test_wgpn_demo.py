@@ -95,5 +95,67 @@ class WgpnDemoTests(unittest.TestCase):
             self.node_a.verify(req)
 
 
+    def test_missing_requested_source_field_is_partial_not_match(self):
+        class PartialAdapter:
+            def lookup(self, native_ref, fields):
+                return {"found": True, "registered_proprietor": "SYNTHETIC PERSON"}
+
+        node = RegistryNode("ALB", "node-a", "Synthetic A", PartialAdapter(), self.secret_a,
+                            {"WGPN:ALB:DEMO:1": "ALB-001"})
+        req = make_request("ALB", "WGPN:ALB:DEMO:1",
+                           requested_fields=("registered_proprietor", "tenure_type"))
+        res = node.verify(req)
+        self.assertEqual(res.status, "PARTIAL_RESULT")
+        self.assertTrue(any("tenure_type" in item for item in res.limitations))
+
+    def test_adapter_cannot_return_unrequested_fields(self):
+        class LeakyAdapter:
+            def lookup(self, native_ref, fields):
+                return {"found": True, "registered_proprietor": "SYNTHETIC PERSON",
+                        "private_identifier": "MUST_NOT_LEAK"}
+
+        node = RegistryNode("ALB", "node-a", "Synthetic A", LeakyAdapter(), self.secret_a,
+                            {"WGPN:ALB:DEMO:1": "ALB-001"})
+        req = make_request("ALB", "WGPN:ALB:DEMO:1",
+                           requested_fields=("registered_proprietor",))
+        with self.assertRaisesRegex(ValueError, "SOURCE_RETURNED_UNREQUESTED_FIELD"):
+            node.verify(req)
+
+    def test_adapter_timeout_is_normalised(self):
+        class TimeoutAdapter:
+            def lookup(self, native_ref, fields):
+                raise TimeoutError("internal detail must not escape")
+
+        node = RegistryNode("ALB", "node-a", "Synthetic A", TimeoutAdapter(), self.secret_a,
+                            {"WGPN:ALB:DEMO:1": "ALB-001"})
+        req = make_request("ALB", "WGPN:ALB:DEMO:1")
+        with self.assertRaisesRegex(ValueError, "SOURCE_TIMEOUT"):
+            node.verify(req)
+
+    def test_adapter_failure_is_normalised_without_leaking_details(self):
+        class BrokenAdapter:
+            def lookup(self, native_ref, fields):
+                raise RuntimeError("secret database password")
+
+        node = RegistryNode("ALB", "node-a", "Synthetic A", BrokenAdapter(), self.secret_a,
+                            {"WGPN:ALB:DEMO:1": "ALB-001"})
+        req = make_request("ALB", "WGPN:ALB:DEMO:1")
+        with self.assertRaisesRegex(ValueError, "SOURCE_UNAVAILABLE") as ctx:
+            node.verify(req)
+        self.assertNotIn("secret database password", str(ctx.exception))
+
+    def test_future_source_timestamp_is_rejected(self):
+        class FutureAdapter:
+            def lookup(self, native_ref, fields):
+                return {"found": True, "source_record_updated_at": "2099-01-01T00:00:00Z"}
+
+        node = RegistryNode("ALB", "node-a", "Synthetic A", FutureAdapter(), self.secret_a,
+                            {"WGPN:ALB:DEMO:1": "ALB-001"})
+        req = make_request("ALB", "WGPN:ALB:DEMO:1",
+                           requested_fields=("source_record_updated_at",))
+        with self.assertRaisesRegex(ValueError, "SOURCE_TIMESTAMP_IN_FUTURE"):
+            node.verify(req)
+
+
 if __name__ == "__main__":
     unittest.main()
