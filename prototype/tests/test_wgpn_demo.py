@@ -1,8 +1,10 @@
+import hashlib
+import hmac
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
 from prototype.wgpn_demo import (
-    AlbionAdapter, BorealiaAdapter, RegistryNode, make_request,
+    AlbionAdapter, BorealiaAdapter, RegistryNode, canonical_json, make_request,
     verify_demo_response,
 )
 
@@ -14,6 +16,11 @@ class WgpnDemoTests(unittest.TestCase):
                                    {"WGPN:ALB:DEMO:1": "ALB-001", "WGPN:ALB:DEMO:MISSING": "ALB-MISSING"})
         self.node_b = RegistryNode("BOR", "node-b", "Synthetic B", BorealiaAdapter(), self.secret_b,
                                    {"WGPN:BOR:DEMO:2": "BR-77"})
+
+    def _resign(self, response, secret):
+        response.signature = hmac.new(secret, canonical_json(response.unsigned_payload()),
+                                      hashlib.sha256).hexdigest()
+        return response
 
     def test_two_native_schemas_normalise_to_common_concepts(self):
         req_a = make_request("ALB", "WGPN:ALB:DEMO:1")
@@ -33,6 +40,18 @@ class WgpnDemoTests(unittest.TestCase):
         self.assertTrue(verify_demo_response(res, self.secret_a, req))
         self.assertFalse(verify_demo_response(res, self.secret_a, replace(req, purpose="different-purpose")))
         self.assertFalse(verify_demo_response(res, self.secret_a, replace(req, audience="other-app")))
+
+    def test_response_property_ref_mismatch_rejected_even_with_valid_signature(self):
+        req = make_request("ALB", "WGPN:ALB:DEMO:1")
+        res = self.node_a.verify(req)
+        altered = self._resign(replace(res, property_ref="WGPN:ALB:DEMO:OTHER"), self.secret_a)
+        self.assertFalse(verify_demo_response(altered, self.secret_a, req))
+
+    def test_response_jurisdiction_mismatch_rejected_even_with_valid_signature(self):
+        req = make_request("ALB", "WGPN:ALB:DEMO:1")
+        res = self.node_a.verify(req)
+        altered = self._resign(replace(res, jurisdiction="BOR"), self.secret_a)
+        self.assertFalse(verify_demo_response(altered, self.secret_a, req))
 
     def test_tampering_is_detected(self):
         req = make_request("ALB", "WGPN:ALB:DEMO:1")
@@ -94,7 +113,6 @@ class WgpnDemoTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "REPLAY_DETECTED"):
             self.node_a.verify(req)
 
-
     def test_missing_requested_source_field_is_partial_not_match(self):
         class PartialAdapter:
             def lookup(self, native_ref, fields):
@@ -123,6 +141,19 @@ class WgpnDemoTests(unittest.TestCase):
         self.assertEqual(res.status, "PARTIAL_RESULT")
         self.assertTrue(any("tenure_type" in item for item in res.limitations))
 
+    def test_adapter_payload_is_not_mutated(self):
+        payload = {"found": True, "registered_proprietor": "SYNTHETIC PERSON"}
+        class ReusedPayloadAdapter:
+            def lookup(self, native_ref, fields):
+                return payload
+
+        node = RegistryNode("ALB", "node-a", "Synthetic A", ReusedPayloadAdapter(), self.secret_a,
+                            {"WGPN:ALB:DEMO:1": "ALB-001"})
+        req = make_request("ALB", "WGPN:ALB:DEMO:1",
+                           requested_fields=("registered_proprietor",))
+        node.verify(req)
+        self.assertEqual(payload, {"found": True, "registered_proprietor": "SYNTHETIC PERSON"})
+
     def test_adapter_cannot_return_unrequested_fields(self):
         class LeakyAdapter:
             def lookup(self, native_ref, fields):
@@ -134,6 +165,40 @@ class WgpnDemoTests(unittest.TestCase):
         req = make_request("ALB", "WGPN:ALB:DEMO:1",
                            requested_fields=("registered_proprietor",))
         with self.assertRaisesRegex(ValueError, "SOURCE_RETURNED_UNREQUESTED_FIELD"):
+            node.verify(req)
+
+    def test_adapter_wrong_field_types_rejected(self):
+        bad_payloads = [
+            {"found": True, "registered_proprietor": ["not", "a", "string"]},
+            {"found": True, "tenure_type": 7},
+            {"found": True, "registered_charges": "not-a-list"},
+            {"found": True, "registered_charges": ["valid", 3]},
+            {"found": True, "source_record_updated_at": 123},
+            {"found": "true", "registered_proprietor": "SYNTHETIC PERSON"},
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                class BadAdapter:
+                    def lookup(self, native_ref, fields):
+                        return payload
+
+                node = RegistryNode("ALB", "node-a", "Synthetic A", BadAdapter(), self.secret_a,
+                                    {"WGPN:ALB:DEMO:1": "ALB-001"})
+                req = make_request("ALB", "WGPN:ALB:DEMO:1",
+                                   requested_fields=tuple(k for k in payload if k != "found"))
+                with self.assertRaisesRegex(ValueError, "SOURCE_DATA_INVALID"):
+                    node.verify(req)
+
+    def test_malformed_source_timestamp_is_normalised_to_source_data_invalid(self):
+        class MalformedTimestampAdapter:
+            def lookup(self, native_ref, fields):
+                return {"found": True, "source_record_updated_at": "not-a-timestamp"}
+
+        node = RegistryNode("ALB", "node-a", "Synthetic A", MalformedTimestampAdapter(), self.secret_a,
+                            {"WGPN:ALB:DEMO:1": "ALB-001"})
+        req = make_request("ALB", "WGPN:ALB:DEMO:1",
+                           requested_fields=("source_record_updated_at",))
+        with self.assertRaisesRegex(ValueError, "SOURCE_DATA_INVALID"):
             node.verify(req)
 
     def test_adapter_timeout_is_normalised(self):
