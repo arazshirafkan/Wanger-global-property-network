@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 import hashlib
 import hmac
 import json
+import uuid
 from typing import Any
 
 
@@ -34,6 +35,7 @@ def parse_timestamp(value: str) -> datetime:
 @dataclass(frozen=True)
 class VerificationRequest:
     request_id: str
+    nonce: str
     audience: str
     jurisdiction: str
     property_ref: str
@@ -54,6 +56,7 @@ class VerificationResponse:
     source_name: str
     property_ref: str
     status: str
+    freshness_assessment: str
     result: dict[str, Any]
     queried_at: str
     source_effective_at: str
@@ -108,16 +111,23 @@ class RegistryNode:
         self.source_name, self.adapter, self._secret = source_name, adapter, secret
         # Explicit demo-only WGPN alias -> jurisdiction-native identifier mapping.
         self.property_map = dict(property_map)
+        # In-memory replay guard for demonstration only; production needs a shared,
+        # durable, bounded replay store with atomic consume semantics.
+        self._seen_nonces = set()
 
     def _validate_request(self, request, now):
         if request.jurisdiction != self.jurisdiction:
             raise ValueError("JURISDICTION_MISMATCH")
-        if not all(isinstance(v, str) and v.strip() for v in
-                   (request.request_id, request.audience, request.property_ref, request.purpose)):
+        required = (request.request_id, request.nonce, request.audience,
+                    request.property_ref, request.purpose)
+        if not all(isinstance(v, str) and v.strip() for v in required):
             raise ValueError("INVALID_REQUEST_ENVELOPE")
-        if len(request.request_id) > 128 or len(request.audience) > 256 or len(request.purpose) > 256:
+        if (len(request.request_id) > 128 or len(request.nonce) > 128
+                or len(request.audience) > 256 or len(request.purpose) > 256):
             raise ValueError("INVALID_REQUEST_ENVELOPE")
         if not isinstance(request.requested_fields, tuple) or not request.requested_fields:
+            raise ValueError("INVALID_REQUESTED_FIELDS")
+        if any(not isinstance(field, str) or not field.strip() for field in request.requested_fields):
             raise ValueError("INVALID_REQUESTED_FIELDS")
         if len(set(request.requested_fields)) != len(request.requested_fields):
             raise ValueError("DUPLICATE_REQUESTED_FIELDS")
@@ -134,6 +144,8 @@ class RegistryNode:
             raise ValueError("REQUEST_LIFETIME_TOO_LONG")
         if now - issued > MAX_REQUEST_AGE:
             raise ValueError("REQUEST_TOO_OLD")
+        if request.nonce in self._seen_nonces:
+            raise ValueError("REPLAY_DETECTED")
         native_ref = self.property_map.get(request.property_ref)
         if native_ref is None:
             raise ValueError("IDENTIFIER_NOT_RESOLVED")
@@ -142,6 +154,7 @@ class RegistryNode:
     def verify(self, request):
         now = datetime.now(timezone.utc)
         native_ref = self._validate_request(request, now)
+        self._seen_nonces.add(request.nonce)
         result = self.adapter.lookup(native_ref, request.requested_fields)
         found = result.pop("found", None)
         if not isinstance(found, bool):
@@ -150,16 +163,17 @@ class RegistryNode:
         limitations = ["Synthetic registry; not an official source.",
                        "A registry match does not establish authority to sell.",
                        "Only requested fields and this source's coverage were checked.",
+                       "Freshness policy is not assessed by this demonstration.",
                        "No legal conclusion or title guarantee is provided."]
         stamp = now.isoformat().replace("+00:00", "Z")
         source_stamp = result.get("source_record_updated_at", stamp)
-        # Reject malformed source timestamps rather than presenting them as trustworthy.
         parse_timestamp(source_stamp)
         response = VerificationResponse(
             "0.1.0-demo", request.request_id,
             hashlib.sha256(canonical_json(asdict(request))).hexdigest(),
             request.audience, self.issuer, self.jurisdiction, self.source_name,
-            request.property_ref, status, result, stamp, source_stamp, limitations)
+            request.property_ref, status, "NOT_ASSESSED_DEMO", result, stamp,
+            source_stamp, limitations)
         response.signature = hmac.new(self._secret, canonical_json(response.unsigned_payload()),
                                       hashlib.sha256).hexdigest()
         return response
@@ -181,7 +195,8 @@ def verify_demo_response(response, secret, expected_request):
 def make_request(jurisdiction, property_ref, **overrides):
     now = datetime.now(timezone.utc)
     values = dict(
-        request_id="req-demo-" + property_ref,
+        request_id="req-" + uuid.uuid4().hex,
+        nonce=uuid.uuid4().hex,
         audience="synthetic-buyer-app",
         jurisdiction=jurisdiction,
         property_ref=property_ref,
