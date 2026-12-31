@@ -34,4 +34,4 @@ WGPN connects independently governed official property registries through open, 
 ## Run the synthetic prototype
 From the repository root: `python -m unittest discover -s prototype/tests -v`
 
-The demo uses HMAC only for local tamper-detection illustration. Its in-memory replay guard is not production-ready.
+The demo uses HMAC only for local tamper-detection illustration. Its in-memory replay guard is not production-ready. GitHub Actions runs the unit suite and a demo smoke test for relevant changes.
