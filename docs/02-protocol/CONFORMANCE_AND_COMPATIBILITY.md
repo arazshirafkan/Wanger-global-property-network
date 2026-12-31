@@ -5,7 +5,8 @@ A node is not interoperable merely because it can exchange JSON. It must preserv
 - Schema validation for each supported protocol version.
 - Request lifecycle, expiry, nonce, and audience binding.
 - Jurisdiction/profile and identifier namespace validation.
-- Result-state and partial-result semantics.
+- Result-state and partial-result semantics, including no-match scope.
+- Adapter contract: reject unrequested fields, malformed payloads, and invalid timestamps; distinguish timeout, unavailable, and no-match.
 - Signature validation and trust status handling.
 - Negative cases: replay, substitution, downgrade, invalid issuer, stale response, unavailable source.
 - Adapter mapping fixtures and semantic-loss assertions.
