@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
-from wgpn_demo import AlbionAdapter, BorealiaAdapter, RegistryNode, make_request, verify_demo_response
+from prototype.wgpn_demo import AlbionAdapter, BorealiaAdapter, RegistryNode, make_request, verify_demo_response
 
 
 class WgpnDemoTests(unittest.TestCase):
