@@ -7,8 +7,28 @@ import json
 from typing import Any
 
 
+ALLOWED_FIELDS = frozenset({
+    "registered_proprietor", "tenure_type", "registered_charges",
+    "source_record_updated_at",
+})
+MAX_REQUEST_LIFETIME = timedelta(minutes=5)
+MAX_REQUEST_AGE = timedelta(minutes=5)
+
+
 def canonical_json(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def parse_timestamp(value: str) -> datetime:
+    if not isinstance(value, str) or not value:
+        raise ValueError("INVALID_TIMESTAMP")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("INVALID_TIMESTAMP") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("TIMESTAMP_MUST_INCLUDE_TIMEZONE")
+    return parsed.astimezone(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -27,6 +47,7 @@ class VerificationRequest:
 class VerificationResponse:
     protocol_version: str
     request_id: str
+    request_digest: str
     audience: str
     issuer: str
     jurisdiction: str
@@ -82,65 +103,112 @@ class BorealiaAdapter(RegistryAdapter):
 
 
 class RegistryNode:
-    def __init__(self, jurisdiction, issuer, source_name, adapter, secret):
+    def __init__(self, jurisdiction, issuer, source_name, adapter, secret, property_map):
         self.jurisdiction, self.issuer = jurisdiction, issuer
         self.source_name, self.adapter, self._secret = source_name, adapter, secret
+        # Explicit demo-only WGPN alias -> jurisdiction-native identifier mapping.
+        self.property_map = dict(property_map)
 
-    def verify(self, request, native_ref):
-        now = datetime.now(timezone.utc)
-        issued = datetime.fromisoformat(request.issued_at.replace("Z", "+00:00"))
-        expires = datetime.fromisoformat(request.expires_at.replace("Z", "+00:00"))
+    def _validate_request(self, request, now):
         if request.jurisdiction != self.jurisdiction:
             raise ValueError("JURISDICTION_MISMATCH")
-        if now > expires or issued > now + timedelta(minutes=1):
-            raise ValueError("REQUEST_EXPIRED_OR_NOT_YET_VALID")
-        if not request.request_id or not request.audience or not request.purpose:
+        if not all(isinstance(v, str) and v.strip() for v in
+                   (request.request_id, request.audience, request.property_ref, request.purpose)):
             raise ValueError("INVALID_REQUEST_ENVELOPE")
+        if len(request.request_id) > 128 or len(request.audience) > 256 or len(request.purpose) > 256:
+            raise ValueError("INVALID_REQUEST_ENVELOPE")
+        if not isinstance(request.requested_fields, tuple) or not request.requested_fields:
+            raise ValueError("INVALID_REQUESTED_FIELDS")
+        if len(set(request.requested_fields)) != len(request.requested_fields):
+            raise ValueError("DUPLICATE_REQUESTED_FIELDS")
+        if any(field not in ALLOWED_FIELDS for field in request.requested_fields):
+            raise ValueError("UNSUPPORTED_REQUESTED_FIELD")
+
+        issued = parse_timestamp(request.issued_at)
+        expires = parse_timestamp(request.expires_at)
+        if issued > now + timedelta(seconds=30):
+            raise ValueError("REQUEST_ISSUED_IN_FUTURE")
+        if expires <= now or expires <= issued:
+            raise ValueError("REQUEST_EXPIRED_OR_INVALID")
+        if expires - issued > MAX_REQUEST_LIFETIME:
+            raise ValueError("REQUEST_LIFETIME_TOO_LONG")
+        if now - issued > MAX_REQUEST_AGE:
+            raise ValueError("REQUEST_TOO_OLD")
+        native_ref = self.property_map.get(request.property_ref)
+        if native_ref is None:
+            raise ValueError("IDENTIFIER_NOT_RESOLVED")
+        return native_ref
+
+    def verify(self, request):
+        now = datetime.now(timezone.utc)
+        native_ref = self._validate_request(request, now)
         result = self.adapter.lookup(native_ref, request.requested_fields)
-        found = result.pop("found")
+        found = result.pop("found", None)
+        if not isinstance(found, bool):
+            raise ValueError("SOURCE_DATA_INVALID")
         status = "VERIFIED_MATCH" if found else "NO_MATCH_WITHIN_SCOPE"
         limitations = ["Synthetic registry; not an official source.",
                        "A registry match does not establish authority to sell.",
                        "Only requested fields and this source's coverage were checked.",
                        "No legal conclusion or title guarantee is provided."]
         stamp = now.isoformat().replace("+00:00", "Z")
+        source_stamp = result.get("source_record_updated_at", stamp)
+        # Reject malformed source timestamps rather than presenting them as trustworthy.
+        parse_timestamp(source_stamp)
         response = VerificationResponse(
-            "0.1.0-demo", request.request_id, request.audience, self.issuer,
-            self.jurisdiction, self.source_name, request.property_ref, status,
-            result, stamp, result.get("source_record_updated_at", stamp), limitations)
+            "0.1.0-demo", request.request_id,
+            hashlib.sha256(canonical_json(asdict(request))).hexdigest(),
+            request.audience, self.issuer, self.jurisdiction, self.source_name,
+            request.property_ref, status, result, stamp, source_stamp, limitations)
         response.signature = hmac.new(self._secret, canonical_json(response.unsigned_payload()),
                                       hashlib.sha256).hexdigest()
         return response
 
 
-def verify_demo_response(response, secret, expected_request_id, expected_audience):
-    if response.request_id != expected_request_id or response.audience != expected_audience:
+def verify_demo_response(response, secret, expected_request):
+    """Verify demo integrity and bind the response to the complete expected request."""
+    if response.signature_alg != "HMAC-SHA256-DEMO-ONLY":
+        return False
+    if response.request_id != expected_request.request_id or response.audience != expected_request.audience:
+        return False
+    expected_digest = hashlib.sha256(canonical_json(asdict(expected_request))).hexdigest()
+    if not hmac.compare_digest(response.request_digest, expected_digest):
         return False
     expected = hmac.new(secret, canonical_json(response.unsigned_payload()), hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, response.signature)
 
 
-def make_request(jurisdiction, property_ref):
+def make_request(jurisdiction, property_ref, **overrides):
     now = datetime.now(timezone.utc)
-    return VerificationRequest("req-demo-0001", "synthetic-buyer-app", jurisdiction,
-        property_ref, "synthetic-sale-due-diligence",
-        ("registered_proprietor", "tenure_type", "registered_charges", "source_record_updated_at"),
-        now.isoformat().replace("+00:00", "Z"),
-        (now + timedelta(minutes=2)).isoformat().replace("+00:00", "Z"))
+    values = dict(
+        request_id="req-demo-" + property_ref,
+        audience="synthetic-buyer-app",
+        jurisdiction=jurisdiction,
+        property_ref=property_ref,
+        purpose="synthetic-sale-due-diligence",
+        requested_fields=("registered_proprietor", "tenure_type", "registered_charges",
+                          "source_record_updated_at"),
+        issued_at=now.isoformat().replace("+00:00", "Z"),
+        expires_at=(now + timedelta(minutes=2)).isoformat().replace("+00:00", "Z"),
+    )
+    values.update(overrides)
+    return VerificationRequest(**values)
 
 
 def main():
     examples = [
         (RegistryNode("ALB", "node-alb-demo", "Albion Synthetic Register",
-                      AlbionAdapter(), b"local-demo-secret-albion"),
-         make_request("ALB", "WGPN:ALB:DEMO:ALB-001"), "ALB-001", b"local-demo-secret-albion"),
+                      AlbionAdapter(), b"local-demo-secret-albion",
+                      {"WGPN:ALB:DEMO:ALB-001": "ALB-001"}),
+         make_request("ALB", "WGPN:ALB:DEMO:ALB-001"), b"local-demo-secret-albion"),
         (RegistryNode("BOR", "node-bor-demo", "Borealia Synthetic Register",
-                      BorealiaAdapter(), b"local-demo-secret-borealia"),
-         make_request("BOR", "WGPN:BOR:DEMO:BR-77"), "BR-77", b"local-demo-secret-borealia")]
-    for node, request, native_ref, secret in examples:
-        response = node.verify(request, native_ref)
+                      BorealiaAdapter(), b"local-demo-secret-borealia",
+                      {"WGPN:BOR:DEMO:BR-77": "BR-77"}),
+         make_request("BOR", "WGPN:BOR:DEMO:BR-77"), b"local-demo-secret-borealia")]
+    for node, request, secret in examples:
+        response = node.verify(request)
         print(json.dumps(asdict(response), indent=2, ensure_ascii=False))
-        print("signature_valid:", verify_demo_response(response, secret, request.request_id, request.audience))
+        print("signature_valid:", verify_demo_response(response, secret, request))
 
 
 if __name__ == "__main__":
