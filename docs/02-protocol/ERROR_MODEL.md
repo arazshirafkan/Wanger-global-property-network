@@ -32,6 +32,7 @@ Stable machine-readable error codes used by the Phase 0 demonstrator and intende
 | SOURCE_TIMESTAMP_IN_FUTURE | A source-effective timestamp exceeds the permitted clock-skew allowance. |
 | STALE_RESULT | The source result fails the applicable freshness policy. |
 | TRUST_STATUS_UNKNOWN | The participant or trust anchor cannot be evaluated. |
+| TRUST_VALIDATION_FAILED | The supplied participant, key, or trust evidence failed validation. |
 | SIGNATURE_INVALID | The response signature or integrity proof is invalid. |
 | REPLAY_DETECTED | A previously consumed nonce/request is presented again. |
 | RATE_LIMITED | The requester has exceeded an applicable rate limit. |
