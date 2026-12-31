@@ -109,6 +109,20 @@ class WgpnDemoTests(unittest.TestCase):
         self.assertTrue(any("tenure_type" in item for item in res.limitations))
         self.assertIsNone(res.source_effective_at)
 
+    def test_null_requested_source_value_is_partial(self):
+        class NullValueAdapter:
+            def lookup(self, native_ref, fields):
+                return {"found": True, "registered_proprietor": "SYNTHETIC PERSON",
+                        "tenure_type": None}
+
+        node = RegistryNode("ALB", "node-a", "Synthetic A", NullValueAdapter(), self.secret_a,
+                            {"WGPN:ALB:DEMO:1": "ALB-001"})
+        req = make_request("ALB", "WGPN:ALB:DEMO:1",
+                           requested_fields=("registered_proprietor", "tenure_type"))
+        res = node.verify(req)
+        self.assertEqual(res.status, "PARTIAL_RESULT")
+        self.assertTrue(any("tenure_type" in item for item in res.limitations))
+
     def test_adapter_cannot_return_unrequested_fields(self):
         class LeakyAdapter:
             def lookup(self, native_ref, fields):
