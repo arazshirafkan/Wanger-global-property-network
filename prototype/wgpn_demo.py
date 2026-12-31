@@ -59,7 +59,7 @@ class VerificationResponse:
     freshness_assessment: str
     result: dict[str, Any]
     queried_at: str
-    source_effective_at: str
+    source_effective_at: str | None
     limitations: list[str]
     signature_alg: str = "HMAC-SHA256-DEMO-ONLY"
     signature: str = ""
@@ -183,10 +183,12 @@ class RegistryNode:
         if missing:
             limitations.append("Requested fields unavailable: " + ", ".join(missing))
         stamp = now.isoformat().replace("+00:00", "Z")
-        source_stamp = result.get("source_record_updated_at", stamp)
-        parsed_source_stamp = parse_timestamp(source_stamp)
-        if parsed_source_stamp > now + timedelta(seconds=30):
-            raise ValueError("SOURCE_TIMESTAMP_IN_FUTURE")
+        # Unknown source-effective time stays unknown; never substitute query time.
+        source_stamp = result.get("source_record_updated_at")
+        if source_stamp is not None:
+            parsed_source_stamp = parse_timestamp(source_stamp)
+            if parsed_source_stamp > now + timedelta(seconds=30):
+                raise ValueError("SOURCE_TIMESTAMP_IN_FUTURE")
         response = VerificationResponse(
             "0.1.0-demo", request.request_id,
             hashlib.sha256(canonical_json(asdict(request))).hexdigest(),
