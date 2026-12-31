@@ -107,6 +107,7 @@ class WgpnDemoTests(unittest.TestCase):
         res = node.verify(req)
         self.assertEqual(res.status, "PARTIAL_RESULT")
         self.assertTrue(any("tenure_type" in item for item in res.limitations))
+        self.assertIsNone(res.source_effective_at)
 
     def test_adapter_cannot_return_unrequested_fields(self):
         class LeakyAdapter:
