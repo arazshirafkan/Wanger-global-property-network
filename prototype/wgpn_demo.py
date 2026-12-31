@@ -172,7 +172,10 @@ class RegistryNode:
             raise ValueError("SOURCE_RETURNED_UNREQUESTED_FIELD")
         if not found and result:
             raise ValueError("SOURCE_DATA_INVALID")
-        missing = sorted(set(request.requested_fields) - set(result)) if found else []
+        missing = sorted(
+            field for field in request.requested_fields
+            if field not in result or result[field] is None
+        ) if found else []
         status = ("NO_MATCH_WITHIN_SCOPE" if not found else
                   "PARTIAL_RESULT" if missing else "VERIFIED_MATCH")
         limitations = ["Synthetic registry; not an official source.",
