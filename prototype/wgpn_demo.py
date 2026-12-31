@@ -1,4 +1,5 @@
 """WGPN Phase 0 demonstrator. Synthetic data only; never use in production."""
+from copy import deepcopy
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone, timedelta
 import hashlib
@@ -12,6 +13,12 @@ ALLOWED_FIELDS = frozenset({
     "registered_proprietor", "tenure_type", "registered_charges",
     "source_record_updated_at",
 })
+FIELD_TYPES = {
+    "registered_proprietor": str,
+    "tenure_type": str,
+    "registered_charges": list,
+    "source_record_updated_at": str,
+}
 MAX_REQUEST_LIFETIME = timedelta(minutes=5)
 MAX_REQUEST_AGE = timedelta(minutes=5)
 
@@ -24,7 +31,8 @@ def parse_timestamp(value: str) -> datetime:
     if not isinstance(value, str) or not value:
         raise ValueError("INVALID_TIMESTAMP")
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        normalised = value[:-1] + "+00:00" if value.endswith("Z") else value
+        parsed = datetime.fromisoformat(normalised)
     except ValueError as exc:
         raise ValueError("INVALID_TIMESTAMP") from exc
     if parsed.tzinfo is None or parsed.utcoffset() is None:
@@ -123,7 +131,8 @@ class RegistryNode:
         if not all(isinstance(v, str) and v.strip() for v in required):
             raise ValueError("INVALID_REQUEST_ENVELOPE")
         if (len(request.request_id) > 128 or len(request.nonce) > 128
-                or len(request.audience) > 256 or len(request.purpose) > 256):
+                or len(request.audience) > 256 or len(request.purpose) > 256
+                or len(request.jurisdiction) > 32 or len(request.property_ref) > 512):
             raise ValueError("INVALID_REQUEST_ENVELOPE")
         if not isinstance(request.requested_fields, tuple) or not request.requested_fields:
             raise ValueError("INVALID_REQUESTED_FIELDS")
@@ -139,7 +148,7 @@ class RegistryNode:
         if issued > now + timedelta(seconds=30):
             raise ValueError("REQUEST_ISSUED_IN_FUTURE")
         if expires <= now or expires <= issued:
-            raise ValueError("REQUEST_EXPIRED_OR_INVALID")
+            raise ValueError("REQUEST_EXPIRED")
         if expires - issued > MAX_REQUEST_LIFETIME:
             raise ValueError("REQUEST_LIFETIME_TOO_LONG")
         if now - issued > MAX_REQUEST_AGE:
@@ -151,27 +160,50 @@ class RegistryNode:
             raise ValueError("IDENTIFIER_NOT_RESOLVED")
         return native_ref
 
+    @staticmethod
+    def _validate_source_payload(payload, requested_fields):
+        if not isinstance(payload, dict):
+            raise ValueError("SOURCE_DATA_INVALID")
+        result = deepcopy(payload)
+        found = result.pop("found", None)
+        if type(found) is not bool:
+            raise ValueError("SOURCE_DATA_INVALID")
+        if any(not isinstance(key, str) for key in result):
+            raise ValueError("SOURCE_DATA_INVALID")
+        unexpected = set(result) - set(requested_fields)
+        if unexpected:
+            raise ValueError("SOURCE_RETURNED_UNREQUESTED_FIELD")
+        if not found and result:
+            raise ValueError("SOURCE_DATA_INVALID")
+        if found:
+            for field, value in result.items():
+                expected_type = FIELD_TYPES.get(field)
+                if expected_type is None or type(value) is not expected_type:
+                    raise ValueError("SOURCE_DATA_INVALID")
+                if field == "registered_charges":
+                    if any(not isinstance(item, str) or not item.strip() for item in value):
+                        raise ValueError("SOURCE_DATA_INVALID")
+                elif not value.strip():
+                    raise ValueError("SOURCE_DATA_INVALID")
+                if field == "source_record_updated_at":
+                    try:
+                        parse_timestamp(value)
+                    except ValueError as exc:
+                        raise ValueError("SOURCE_DATA_INVALID") from exc
+        return found, result
+
     def verify(self, request):
         now = datetime.now(timezone.utc)
         native_ref = self._validate_request(request, now)
         self._seen_nonces.add(request.nonce)
         try:
-            result = self.adapter.lookup(native_ref, request.requested_fields)
+            adapter_payload = self.adapter.lookup(native_ref, request.requested_fields)
         except TimeoutError as exc:
             raise ValueError("SOURCE_TIMEOUT") from exc
         except Exception as exc:
             # Do not expose adapter internals or source-specific exception details.
             raise ValueError("SOURCE_UNAVAILABLE") from exc
-        if not isinstance(result, dict):
-            raise ValueError("SOURCE_DATA_INVALID")
-        found = result.pop("found", None)
-        if not isinstance(found, bool):
-            raise ValueError("SOURCE_DATA_INVALID")
-        unexpected = set(result) - set(request.requested_fields)
-        if unexpected:
-            raise ValueError("SOURCE_RETURNED_UNREQUESTED_FIELD")
-        if not found and result:
-            raise ValueError("SOURCE_DATA_INVALID")
+        found, result = self._validate_source_payload(adapter_payload, request.requested_fields)
         missing = sorted(
             field for field in request.requested_fields
             if field not in result or result[field] is None
@@ -188,10 +220,8 @@ class RegistryNode:
         stamp = now.isoformat().replace("+00:00", "Z")
         # Unknown source-effective time stays unknown; never substitute query time.
         source_stamp = result.get("source_record_updated_at")
-        if source_stamp is not None:
-            parsed_source_stamp = parse_timestamp(source_stamp)
-            if parsed_source_stamp > now + timedelta(seconds=30):
-                raise ValueError("SOURCE_TIMESTAMP_IN_FUTURE")
+        if source_stamp is not None and parse_timestamp(source_stamp) > now + timedelta(seconds=30):
+            raise ValueError("SOURCE_TIMESTAMP_IN_FUTURE")
         response = VerificationResponse(
             "0.1.0-demo", request.request_id,
             hashlib.sha256(canonical_json(asdict(request))).hexdigest(),
@@ -207,7 +237,10 @@ def verify_demo_response(response, secret, expected_request):
     """Verify demo integrity and bind the response to the complete expected request."""
     if response.signature_alg != "HMAC-SHA256-DEMO-ONLY":
         return False
-    if response.request_id != expected_request.request_id or response.audience != expected_request.audience:
+    if (response.request_id != expected_request.request_id
+            or response.audience != expected_request.audience
+            or response.jurisdiction != expected_request.jurisdiction
+            or response.property_ref != expected_request.property_ref):
         return False
     expected_digest = hashlib.sha256(canonical_json(asdict(expected_request))).hexdigest()
     if not hmac.compare_digest(response.request_digest, expected_digest):
