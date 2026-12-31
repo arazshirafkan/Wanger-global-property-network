@@ -155,19 +155,38 @@ class RegistryNode:
         now = datetime.now(timezone.utc)
         native_ref = self._validate_request(request, now)
         self._seen_nonces.add(request.nonce)
-        result = self.adapter.lookup(native_ref, request.requested_fields)
+        try:
+            result = self.adapter.lookup(native_ref, request.requested_fields)
+        except TimeoutError as exc:
+            raise ValueError("SOURCE_TIMEOUT") from exc
+        except Exception as exc:
+            # Do not expose adapter internals or source-specific exception details.
+            raise ValueError("SOURCE_UNAVAILABLE") from exc
+        if not isinstance(result, dict):
+            raise ValueError("SOURCE_DATA_INVALID")
         found = result.pop("found", None)
         if not isinstance(found, bool):
             raise ValueError("SOURCE_DATA_INVALID")
-        status = "VERIFIED_MATCH" if found else "NO_MATCH_WITHIN_SCOPE"
+        unexpected = set(result) - set(request.requested_fields)
+        if unexpected:
+            raise ValueError("SOURCE_RETURNED_UNREQUESTED_FIELD")
+        if not found and result:
+            raise ValueError("SOURCE_DATA_INVALID")
+        missing = sorted(set(request.requested_fields) - set(result)) if found else []
+        status = ("NO_MATCH_WITHIN_SCOPE" if not found else
+                  "PARTIAL_RESULT" if missing else "VERIFIED_MATCH")
         limitations = ["Synthetic registry; not an official source.",
                        "A registry match does not establish authority to sell.",
                        "Only requested fields and this source's coverage were checked.",
                        "Freshness policy is not assessed by this demonstration.",
                        "No legal conclusion or title guarantee is provided."]
+        if missing:
+            limitations.append("Requested fields unavailable: " + ", ".join(missing))
         stamp = now.isoformat().replace("+00:00", "Z")
         source_stamp = result.get("source_record_updated_at", stamp)
-        parse_timestamp(source_stamp)
+        parsed_source_stamp = parse_timestamp(source_stamp)
+        if parsed_source_stamp > now + timedelta(seconds=30):
+            raise ValueError("SOURCE_TIMESTAMP_IN_FUTURE")
         response = VerificationResponse(
             "0.1.0-demo", request.request_id,
             hashlib.sha256(canonical_json(asdict(request))).hexdigest(),
