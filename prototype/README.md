@@ -13,7 +13,7 @@ python -m unittest discover -s prototype/tests -v
 python -m prototype.wgpn_demo
 ```
 
-GitHub Actions runs the unit suite and demonstrator smoke test on relevant pull-request and branch pushes.
+GitHub Actions runs the unit suite and demonstrator smoke test on relevant pull-request and branch pushes. Regression coverage includes partial data, unrequested-field leakage, adapter timeouts/failures, and future source timestamps.
 
 HMAC-SHA256 is a local teaching mechanism only. The in-memory nonce set is also demonstration-only. Production requires independently governed asymmetric signatures, authenticated trust metadata, durable bounded replay protection, a reviewed trust framework, and source-specific freshness policies.
 
