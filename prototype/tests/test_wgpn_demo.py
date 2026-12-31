@@ -1,18 +1,24 @@
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
-from prototype.wgpn_demo import AlbionAdapter, BorealiaAdapter, RegistryNode, make_request, verify_demo_response
+from prototype.wgpn_demo import (
+    AlbionAdapter, BorealiaAdapter, RegistryNode, make_request,
+    verify_demo_response,
+)
 
 
 class WgpnDemoTests(unittest.TestCase):
     def setUp(self):
         self.secret_a, self.secret_b = b"test-secret-albion", b"test-secret-borealia"
-        self.node_a = RegistryNode("ALB", "node-a", "Synthetic A", AlbionAdapter(), self.secret_a)
-        self.node_b = RegistryNode("BOR", "node-b", "Synthetic B", BorealiaAdapter(), self.secret_b)
+        self.node_a = RegistryNode("ALB", "node-a", "Synthetic A", AlbionAdapter(), self.secret_a,
+                                   {"WGPN:ALB:DEMO:1": "ALB-001", "WGPN:ALB:DEMO:MISSING": "ALB-MISSING"})
+        self.node_b = RegistryNode("BOR", "node-b", "Synthetic B", BorealiaAdapter(), self.secret_b,
+                                   {"WGPN:BOR:DEMO:2": "BR-77"})
 
     def test_two_native_schemas_normalise_to_common_concepts(self):
-        a = self.node_a.verify(make_request("ALB", "WGPN:ALB:DEMO:1"), "ALB-001")
-        b = self.node_b.verify(make_request("BOR", "WGPN:BOR:DEMO:2"), "BR-77")
+        req_a = make_request("ALB", "WGPN:ALB:DEMO:1")
+        req_b = make_request("BOR", "WGPN:BOR:DEMO:2")
+        a, b = self.node_a.verify(req_a), self.node_b.verify(req_b)
         self.assertEqual(a.status, "VERIFIED_MATCH")
         self.assertEqual(b.status, "VERIFIED_MATCH")
         self.assertEqual(a.result["tenure_type"], "FREEHOLD")
@@ -20,27 +26,34 @@ class WgpnDemoTests(unittest.TestCase):
         self.assertIn("registered_proprietor", a.result)
         self.assertIn("registered_proprietor", b.result)
 
-    def test_signature_is_bound_to_request_and_audience(self):
+    def test_response_is_bound_to_complete_request_and_audience(self):
         req = make_request("ALB", "WGPN:ALB:DEMO:1")
-        res = self.node_a.verify(req, "ALB-001")
-        self.assertTrue(verify_demo_response(res, self.secret_a, req.request_id, req.audience))
-        self.assertFalse(verify_demo_response(res, self.secret_a, "other", req.audience))
-        self.assertFalse(verify_demo_response(res, self.secret_a, req.request_id, "other-app"))
+        res = self.node_a.verify(req)
+        self.assertTrue(verify_demo_response(res, self.secret_a, req))
+        self.assertFalse(verify_demo_response(res, self.secret_a, replace(req, purpose="different-purpose")))
+        self.assertFalse(verify_demo_response(res, self.secret_a, replace(req, audience="other-app")))
 
     def test_tampering_is_detected(self):
         req = make_request("ALB", "WGPN:ALB:DEMO:1")
-        res = self.node_a.verify(req, "ALB-001")
+        res = self.node_a.verify(req)
         res.result["registered_proprietor"] = "ATTACKER"
-        self.assertFalse(verify_demo_response(res, self.secret_a, req.request_id, req.audience))
+        self.assertFalse(verify_demo_response(res, self.secret_a, req))
+
+    def test_unmapped_property_identifier_is_not_reported_as_no_match(self):
+        req = make_request("ALB", "WGPN:ALB:DEMO:UNKNOWN")
+        with self.assertRaisesRegex(ValueError, "IDENTIFIER_NOT_RESOLVED"):
+            self.node_a.verify(req)
 
     def test_no_match_is_limited_to_source_scope(self):
-        res = self.node_a.verify(make_request("ALB", "WGPN:ALB:DEMO:X"), "UNKNOWN")
+        req = make_request("ALB", "WGPN:ALB:DEMO:MISSING")
+        res = self.node_a.verify(req)
         self.assertEqual(res.status, "NO_MATCH_WITHIN_SCOPE")
         self.assertTrue(any("coverage" in x for x in res.limitations))
 
     def test_jurisdiction_mismatch_rejected(self):
+        req = make_request("BOR", "WGPN:BOR:DEMO:2")
         with self.assertRaisesRegex(ValueError, "JURISDICTION_MISMATCH"):
-            self.node_a.verify(make_request("BOR", "WGPN:BOR:DEMO:2"), "ALB-001")
+            self.node_a.verify(req)
 
     def test_expired_request_rejected(self):
         req = make_request("ALB", "WGPN:ALB:DEMO:1")
@@ -48,7 +61,31 @@ class WgpnDemoTests(unittest.TestCase):
         expired = replace(req, issued_at=(old-timedelta(minutes=2)).isoformat(),
                           expires_at=(old-timedelta(minutes=1)).isoformat())
         with self.assertRaisesRegex(ValueError, "REQUEST_EXPIRED"):
-            self.node_a.verify(expired, "ALB-001")
+            self.node_a.verify(expired)
+
+    def test_future_issued_request_rejected(self):
+        future = datetime.now(timezone.utc) + timedelta(minutes=2)
+        req = make_request("ALB", "WGPN:ALB:DEMO:1", issued_at=future.isoformat())
+        with self.assertRaisesRegex(ValueError, "REQUEST_ISSUED_IN_FUTURE"):
+            self.node_a.verify(req)
+
+    def test_overlong_request_lifetime_rejected(self):
+        now = datetime.now(timezone.utc)
+        req = make_request("ALB", "WGPN:ALB:DEMO:1",
+                           issued_at=now.isoformat(),
+                           expires_at=(now + timedelta(hours=1)).isoformat())
+        with self.assertRaisesRegex(ValueError, "REQUEST_LIFETIME_TOO_LONG"):
+            self.node_a.verify(req)
+
+    def test_unknown_requested_field_rejected(self):
+        req = make_request("ALB", "WGPN:ALB:DEMO:1", requested_fields=("owner_password",))
+        with self.assertRaisesRegex(ValueError, "UNSUPPORTED_REQUESTED_FIELD"):
+            self.node_a.verify(req)
+
+    def test_timezone_is_required(self):
+        req = make_request("ALB", "WGPN:ALB:DEMO:1", issued_at="2026-12-31T12:00:00")
+        with self.assertRaisesRegex(ValueError, "TIMESTAMP_MUST_INCLUDE_TIMEZONE"):
+            self.node_a.verify(req)
 
 
 if __name__ == "__main__":
