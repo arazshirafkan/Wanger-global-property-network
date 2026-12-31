@@ -1,5 +1,4 @@
 """WGPN Phase 0 demonstrator. Synthetic data only; never use in production."""
-from copy import deepcopy
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone, timedelta
 import hashlib
@@ -162,9 +161,10 @@ class RegistryNode:
 
     @staticmethod
     def _validate_source_payload(payload, requested_fields):
-        if not isinstance(payload, dict):
+        if type(payload) is not dict:
             raise ValueError("SOURCE_DATA_INVALID")
-        result = deepcopy(payload)
+        # Copy the mapping and mutable list fields without mutating the adapter payload.
+        result = dict(payload)
         found = result.pop("found", None)
         if type(found) is not bool:
             raise ValueError("SOURCE_DATA_INVALID")
@@ -178,11 +178,14 @@ class RegistryNode:
         if found:
             for field, value in result.items():
                 expected_type = FIELD_TYPES.get(field)
+                if value is None:
+                    continue
                 if expected_type is None or type(value) is not expected_type:
                     raise ValueError("SOURCE_DATA_INVALID")
                 if field == "registered_charges":
-                    if any(not isinstance(item, str) or not item.strip() for item in value):
+                    if any(type(item) is not str or not item.strip() for item in value):
                         raise ValueError("SOURCE_DATA_INVALID")
+                    result[field] = list(value)
                 elif not value.strip():
                     raise ValueError("SOURCE_DATA_INVALID")
                 if field == "source_record_updated_at":
